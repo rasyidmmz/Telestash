@@ -361,6 +361,7 @@ pub fn run() {
             let db_pool_for_server = db_pool.clone();
             let app_handle_for_server = app.handle().clone();
             std::thread::spawn(move || {
+                #[cfg(target_os = "windows")]
                 init_com_on_worker_thread();
                 let sys = actix_rt::System::new();
                 sys.block_on(async move {

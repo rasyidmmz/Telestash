@@ -1,6 +1,6 @@
 [package]
 name = "telestash"
-version = "1.9.1"
+version = "1.10.0-rc.1"
 description = "Windows 11 x64 Telegram-backed media and file drive."
 authors = ["rasyidmmz"]
 edition = "2021"
@@ -70,7 +70,7 @@ bcrypt = "0.19"
 constant_time_eq = "0.6"
 # `zip` is retained: it only *creates* archives for the REST bulk-download
 # endpoint. Nothing reads untrusted archives any more.
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 sqlite = { version = "0.37.0", features = ["bundled"] }
 mp4parse = "0.17"
 
