@@ -676,7 +676,12 @@ async fn handle_stream_media_request(
                                     _ => None,
                                 };
                                 let file_size = media_size(&media).unwrap_or(0);
-                                let resolved_name = doc_filename.clone().unwrap_or_else(|| format!("file_{}", message_id));
+                                // Match the library title after an in-place rename via EditMessage.
+                                let resolved_name = if matches!(&media, Media::Document(_)) && !msg.text().is_empty() {
+                                    msg.text().to_string()
+                                } else {
+                                    doc_filename.clone().unwrap_or_else(|| format!("file_{}", message_id))
+                                };
                                 notify_stream_playback_started(&app_handle, message_id, resolved_name, folder_id, file_size);
                                 return build_media_response(
                                     &client, &media, &req, &mime, doc_filename.as_deref(),

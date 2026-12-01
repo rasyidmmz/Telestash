@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { Play, Clock, Trash2, History, Sparkles, ChartPie } from '../../shared/icons.tsx';
-import { WatchHistoryEntry, removeWatchEntry, clearWatchHistory } from '../../../utils/watchHistory';
+import { WatchHistoryEntry, historyKey, removeWatchEntry, clearWatchHistory } from '../../../utils/watchHistory';
 import { useTranslation } from 'react-i18next';
 import { formatBytes } from '../../../utils';
 import { TelegramFile } from '../../../types';
@@ -19,35 +20,42 @@ interface RecentWatchBarProps {
 
 export function RecentWatchBar({ entries, currentFiles, onPlay, onPlayFile, onRefresh, onAnalyticsClick }: RecentWatchBarProps) {
     const { t } = useTranslation();
-    // Exact MPV watch-later positions (read once, on demand — no polling).
-    // Keyed by "folder:message" so identical message ids in different folders
-    // cannot borrow each other's position.
     const [resumePositions, setResumePositions] = useState<Record<string, number>>({});
     useEffect(() => {
         let active = true;
-        invoke<{ folder_id: number | null; message_id: number; seconds: number }[]>('cmd_list_resume_positions')
-            .then((positions) => {
-                if (!active) return;
-                const map: Record<string, number> = {};
-                for (const p of positions) map[`${p.folder_id ?? 'home'}:${p.message_id}`] = p.seconds;
-                setResumePositions(map);
-            })
-            .catch(() => { /* watch-later unavailable — silent */ });
-        return () => { active = false; };
-    }, []);
+        let request = 0;
+        const refreshPositions = () => {
+            if (!active) return;
+            const current = ++request;
+            invoke<{ folder_id: number | null; message_id: number; seconds: number }[]>('cmd_list_resume_positions')
+                .then(positions => {
+                    if (!active || request !== current) return;
+                    setResumePositions(Object.fromEntries(positions.map(position =>
+                        [historyKey(position.folder_id, position.message_id), position.seconds])));
+                })
+                .catch(error => console.warn('Failed to read MPV resume positions:', error));
+        };
+        refreshPositions();
+        window.addEventListener('focus', refreshPositions);
+        const unlisten = listen('mpv-playback-ended', refreshPositions)
+            .catch(error => console.warn('Failed to subscribe to MPV playback end:', error));
+        return () => {
+            active = false;
+            window.removeEventListener('focus', refreshPositions);
+            void unlisten.then(stop => stop?.());
+        };
+    }, [entries]);
 
     const resolveSeconds = (entry: WatchHistoryEntry): number | null => {
-        const mpv = resumePositions[`${entry.folder_id ?? 'home'}:${entry.file_id}`];
-        const stored = entry.last_position_secs ?? 0;
-        const candidate = Math.max(mpv ?? 0, stored);
-        return candidate > 5 ? candidate : null;
+        const candidate = resumePositions[historyKey(entry.folder_id, entry.file_id)] ?? entry.last_position_secs ?? 0;
+        return Number.isFinite(candidate) && candidate > 5 ? candidate : null;
     };
 
     if (!entries || entries.length === 0) return null;
 
-    const handleRemove = (e: React.MouseEvent, fileId: number) => {
+    const handleRemove = (e: React.MouseEvent, entry: WatchHistoryEntry) => {
         e.stopPropagation();
-        removeWatchEntry(fileId);
+        removeWatchEntry(entry.file_id, entry.folder_id);
         onRefresh();
     };
 
@@ -61,22 +69,9 @@ export function RecentWatchBar({ entries, currentFiles, onPlay, onPlayFile, onRe
 
     // Find the relevant recent watched entry matching current open folder/files,
     // or default to the most recent watched entry.
-    const matchingWatched = (currentFiles && currentFiles.length > 0)
-        ? consolidatedEntries.find(entry => {
-            const ep = parseEpisodeInfo(entry.file_name);
-            const epTitle = ep.seriesTitle?.toLowerCase().trim();
-            return currentFiles.some(f => {
-                if (entry.folder_id && f.folder_id && entry.folder_id === f.folder_id) return true;
-                if (epTitle) {
-                    const fInfo = parseEpisodeInfo(f.name);
-                    return fInfo.seriesTitle?.toLowerCase().trim() === epTitle;
-                }
-                return false;
-            });
-        })
-        : consolidatedEntries[0];
-
-    const latestWatched = matchingWatched || consolidatedEntries[0];
+    const matchingWatched = consolidatedEntries.find(entry => currentFiles?.some(file =>
+        (file.folder_id ?? null) === (entry.folder_id ?? null)));
+    const latestWatched = matchingWatched ?? consolidatedEntries[0];
     const latestFileObj: TelegramFile | null = latestWatched ? {
         id: latestWatched.file_id,
         name: latestWatched.file_name,
@@ -182,6 +177,10 @@ export function RecentWatchBar({ entries, currentFiles, onPlay, onPlayFile, onRe
                 {consolidatedEntries.slice(0, 10).map((entry) => {
                     const formattedDate = new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
                     const epInfo = parseEpisodeInfo(entry.file_name);
+                    const position = resolveSeconds(entry);
+                    const pct = position !== null && entry.total_duration_secs && entry.total_duration_secs > 0
+                        ? Math.min(100, position / entry.total_duration_secs * 100) : null;
+                    const actionLabel = position === null ? 'Play' : `Resume at ${formatPosition(position)}`;
 
                     return (
                         <div
@@ -189,7 +188,7 @@ export function RecentWatchBar({ entries, currentFiles, onPlay, onPlayFile, onRe
                             onClick={() => onPlay(entry)}
                             role="button"
                             tabIndex={0}
-                            aria-label={`Resume ${entry.file_name}`}
+                            aria-label={`${actionLabel} · ${entry.file_name}`}
                             onKeyDown={(event) => {
                                 if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
                                 event.preventDefault();
@@ -214,7 +213,7 @@ export function RecentWatchBar({ entries, currentFiles, onPlay, onPlayFile, onRe
                                         {formatBytes(entry.file_size)}
                                     </span>
                                     <button
-                                        onClick={(e) => handleRemove(e, entry.file_id)}
+                                        onClick={(e) => handleRemove(e, entry)}
                                         className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-slate-800 text-slate-500 hover:text-red-400 transition-all ml-1"
                                         title="Remove from history"
                                         aria-label={`Remove ${entry.file_name} from history`}
@@ -238,35 +237,26 @@ export function RecentWatchBar({ entries, currentFiles, onPlay, onPlayFile, onRe
                                 )}
                             </div>
 
-                            {(() => {
-                                const pos = resolveSeconds(entry);
-                                if (pos === null) return null;
-                                const pct = entry.total_duration_secs && entry.total_duration_secs > 0
-                                    ? Math.min(100, (pos / entry.total_duration_secs) * 100)
-                                    : null;
-                                return (
-                                    <div className="mb-2">
-                                        <div className="w-full h-1 rounded-full bg-slate-800 overflow-hidden">
-                                            <div
-                                                className="h-full rounded-full bg-cyan-400/90 transition-all duration-500"
-                                                style={{ width: pct !== null ? `${pct}%` : '100%' }}
-                                            />
-                                        </div>
-                                        {pct !== null && (
-                                            <div className="mt-1 text-[10px] font-mono text-slate-500">
-                                                {Math.round(pct)}% watched
-                                            </div>
-                                        )}
+                            {pct !== null && (
+                                <div className="mb-2">
+                                    <div className="w-full h-1 rounded-full bg-slate-800 overflow-hidden">
+                                        <div
+                                            className="h-full rounded-full bg-cyan-400/90 transition-all duration-500"
+                                            style={{ width: `${pct}%` }}
+                                        />
                                     </div>
-                                );
-                            })()}
+                                    <div className="mt-1 text-[10px] font-mono text-slate-500">
+                                        {Math.round(pct)}% watched
+                                    </div>
+                                </div>
+                            )}
 
                             <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
                                 <MediaBadgesList filename={entry.file_name} maxBadges={2} />
 
                                 <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-slate-300 group-hover:text-emerald-400 group-hover:translate-x-0.5 transition-all">
                                     <Play className="w-2.5 h-2.5 fill-slate-300 group-hover:fill-emerald-400 transition-colors" />
-                                    Resume
+                                    {actionLabel}
                                 </span>
                             </div>
                         </div>
@@ -275,4 +265,9 @@ export function RecentWatchBar({ entries, currentFiles, onPlay, onPlayFile, onRe
             </div>
         </div>
     );
+}
+
+function formatPosition(seconds: number): string {
+    const wholeSeconds = Math.floor(seconds);
+    return `${Math.floor(wholeSeconds / 60)}:${String(wholeSeconds % 60).padStart(2, '0')}`;
 }

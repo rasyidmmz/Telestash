@@ -13,7 +13,7 @@ import { ManageSubtitlesModal } from './ManageSubtitlesModal';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { analyzeSeriesFolder, parseEpisodeInfo, getNextEpisode } from '../../../utils/seriesParser';
-import { WatchHistoryEntry } from '../../../utils/watchHistory';
+import { historyKey, WatchHistoryEntry } from '../../../utils/watchHistory';
 import { formatBytes } from '../../../utils';
 import { VideoSubtitleInfo } from '../../../types';
 
@@ -182,36 +182,24 @@ export function FileExplorer({
         return analyzeSeriesFolder(cleanFiles);
     }, [cleanFiles]);
 
-    // Find latest watch history entry that belongs to this active folder or this series
+    // A filter can hide the current folder's last watched episode.
     const folderWatchProgress = useMemo(() => {
         if (!watchHistory || watchHistory.length === 0 || cleanFiles.length === 0) return null;
 
-        const fileIdsInFolder = new Set(cleanFiles.map(f => f.id));
-        const seriesTitle = seriesAnalysis.seriesTitle?.toLowerCase().trim();
-
-        // Find the latest history entry matching this folder's files or series title
-        const latestMatch = watchHistory.find(entry => {
-            if (fileIdsInFolder.has(entry.file_id)) return true;
-            if (activeFolderId !== null && entry.folder_id === activeFolderId) return true;
-            if (seriesTitle) {
-                const entryInfo = parseEpisodeInfo(entry.file_name);
-                if (entryInfo.seriesTitle && entryInfo.seriesTitle.toLowerCase().trim() === seriesTitle) {
-                    return true;
-                }
-            }
-            return false;
-        });
+        const filesByKey = new Map(files.map(file => [historyKey(file.folder_id, file.id), file]));
+        const latestMatch = watchHistory.find(entry =>
+            filesByKey.has(historyKey(entry.folder_id, entry.file_id))
+            || (!isAllFavoritesView && (entry.folder_id ?? null) === activeFolderId));
 
         if (!latestMatch) return null;
 
-        // Resolve matching TelegramFile object from folder files if available
-        const lastWatchedFile: TelegramFile = cleanFiles.find(f => f.id === latestMatch.file_id) || {
+        const lastWatchedFile: TelegramFile = filesByKey.get(historyKey(latestMatch.folder_id, latestMatch.file_id)) ?? {
             id: latestMatch.file_id,
             name: latestMatch.file_name,
             size: latestMatch.file_size,
             sizeStr: formatBytes(latestMatch.file_size),
-            folder_id: latestMatch.folder_id ?? undefined,
-            type: 'file'
+            folder_id: latestMatch.folder_id,
+            type: 'file',
         };
 
         const nextEpisodeFile = getNextEpisode(lastWatchedFile, cleanFiles);
@@ -225,7 +213,7 @@ export function FileExplorer({
             nextEpisodeFile,
             nextEpisodeInfo,
         };
-    }, [watchHistory, cleanFiles, activeFolderId, seriesAnalysis]);
+    }, [watchHistory, cleanFiles, files, activeFolderId, isAllFavoritesView]);
 
     // Filter files if a specific season is selected
     const activeSeasonFiles = useMemo(() => {
