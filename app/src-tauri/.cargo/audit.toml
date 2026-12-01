@@ -1,0 +1,25 @@
+# cargo-audit configuration for TeleStash (Windows 11 x64 only).
+# Each ignore is reviewed when its advisory or dependency graph changes.
+
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0594 — cookie < 0.18.3: PrivateJar private-cookie key
+    # reuse on Unix when a process forks. TeleStash is Windows-only (no
+    # fork) and uses only plain session cookies (share_routes.rs), never
+    # PrivateJar or signed cookies. actix-web 4.x requires cookie ^0.16
+    # and no 0.16.x backport exists; drop this ignore when actix-web
+    # adopts cookie 0.18+.
+    "RUSTSEC-2026-0594",
+
+    # RUSTSEC-2026-0543 — chrono is unmaintained; no patched release.
+    # Pulled in by grammers-client (Telegram MTProto session handling)
+    # and used directly for timestamps. No replacement within grammers'
+    # API surface; re-check when grammers-client migrates.
+    "RUSTSEC-2026-0543",
+
+    # RUSTSEC-2024-0370 — proc-macro-error is unmaintained; no patched
+    # release. Only reached through glib-macros in the gtk/libappindicator
+    # tray path, which is Linux-only and not compiled for the Windows
+    # 64-bit target.
+    "RUSTSEC-2024-0370",
+]

@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X, ChevronLeft, ChevronRight } from '../../shared/icons.tsx';
 import { invoke } from '@tauri-apps/api/core';
 import { TelegramFile } from '../../../types';
 import { isVideoFile, isAudioFile } from '../../../utils';
 import { toast } from 'sonner';
-import { recordWatchEvent } from '../../../utils/watchHistory';
 import { humanizeError } from '../../../utils/errorHumanizer';
 import i18n from '../../../i18n';
 
@@ -26,75 +25,72 @@ interface MediaPlayerProps {
 
 export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, totalItems, activeFolderId: _activeFolderId, playlistFiles }: MediaPlayerProps) {
     const [streamInfo, setStreamInfo] = useState<StreamInfo | null>(null);
-    const [isPlayingInMpv, setIsPlayingInMpv] = useState(false);
-    const [mpvError, setMpvError] = useState<string | null>(null);
+    const [streamError, setStreamError] = useState<string | null>(null);
+    const [retry, setRetry] = useState(0);
+    const [launchStatus, setLaunchStatus] = useState<{ key: string; error: string | null } | null>(null);
+    const launchRequest = useRef<{ key: string; result: Promise<void> } | null>(null);
 
-    // Get stream info on mount
     useEffect(() => {
-        invoke<StreamInfo>('cmd_get_stream_info').then(setStreamInfo).catch(() => {});
+        let active = true;
+        invoke<StreamInfo>('cmd_get_stream_info').then(info => {
+            if (active) setStreamInfo(info);
+        }).catch(error => {
+            if (active) setStreamError(humanizeError(error, i18n.t('errors.action_play')));
+        });
+        return () => { active = false; };
     }, []);
 
-    // Derive folderIdParam from the file itself, not the sidebar's activeFolderId.
-    // This ensures the stream URL is correct even when resuming from history while
-    // a different folder is active (fixes wrong-title / wrong-stream bug).
-    const fileFolderParam = file.folder_id != null ? file.folder_id.toString() : 'home';
-    const streamUrl = streamInfo
-        ? `${streamInfo.base_url}/stream/${fileFolderParam}/${file.id}/${encodeURIComponent(file.name)}?token=${streamInfo.token}`
-        : null;
-
     const isVideo = isVideoFile(file.name);
-    const isAudio = isAudioFile(file.name);
-    const isMedia = isVideo || isAudio;
+    const isMedia = isVideo || isAudioFile(file.name);
+    const launchKey = `${file.folder_id ?? 'home'}:${file.id}:${retry}`;
+    const currentStatus = launchStatus?.key === launchKey ? launchStatus : null;
+    const mpvError = streamError ?? currentStatus?.error;
 
-    // Reset MPV state when file changes (playlist navigation)
     useEffect(() => {
-        setIsPlayingInMpv(false);
-        setMpvError(null);
-    }, [file.id]);
+        if (!isMedia || !streamInfo) return;
 
-    // Naturally sort playlist files by filename (ascending: Ep 01 -> Ep 02 -> Ep 10)
-    const sortedPlaylistFiles = playlistFiles && playlistFiles.length > 0
-        ? [...playlistFiles].sort((a, b) =>
-            a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
-          )
-        : [];
-
-    const playlistItems = streamInfo && sortedPlaylistFiles.length > 0
-        ? sortedPlaylistFiles.map(f => ({
-            url: `${streamInfo.base_url}/stream/${f.folder_id != null ? f.folder_id.toString() : 'home'}/${f.id}/${encodeURIComponent(f.name)}?token=${streamInfo.token}`,
-            message_id: f.id,
-            folder_id: f.folder_id ?? undefined,
-            title: f.name
-        }))
-        : undefined;
-
-    const startIndex = sortedPlaylistFiles.length > 0
-        ? sortedPlaylistFiles.findIndex(f => f.id === file.id)
-        : undefined;
-
-    // Automatically trigger MPV launch when streamUrl is ready
-    useEffect(() => {
-        if (isMedia && streamUrl && !isPlayingInMpv && !mpvError) {
-            invoke('cmd_play_in_mpv', {
-                url: streamUrl,
+        if (launchRequest.current?.key !== launchKey) {
+            const streamUrlFor = (media: TelegramFile) =>
+                `${streamInfo.base_url}/stream/${media.folder_id ?? 'home'}/${media.id}/${encodeURIComponent(media.name)}?token=${streamInfo.token}`;
+            const folderId = file.folder_id ?? null;
+            const sortedFiles = (playlistFiles ?? []).filter(media => isVideoFile(media.name) || isAudioFile(media.name))
+                .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+            const index = sortedFiles.findIndex(media => media.id === file.id && (media.folder_id ?? null) === folderId);
+            // The visible playlist can omit a history entry because of search or filters.
+            // In that case, launch the selected file on its own.
+            const playlist = index >= 0 ? sortedFiles.map(media => ({
+                url: streamUrlFor(media),
+                message_id: media.id,
+                folder_id: media.folder_id ?? undefined,
+                title: media.name,
+            })) : undefined;
+            setLaunchStatus(null);
+            const args = {
+                url: streamUrlFor(file),
                 messageId: file.id,
-                folderId: file.folder_id,
+                folderId,
                 title: file.name,
-                playlist: playlistItems,
-                startIndex: startIndex !== undefined && startIndex >= 0 ? startIndex : undefined
-            })
-                .then(() => {
-                    setIsPlayingInMpv(true);
-                    recordWatchEvent(file, 'started');
-                })
-                .catch((err) => {
-                    console.error('Failed to play in MPV:', err);
-                    const errMsg = err?.toString() || 'Failed to open MPV';
-                    setMpvError(errMsg);
-                    toast.error(`${humanizeError(err, i18n.t('errors.action_play'))} (${errMsg})`);
-                });
+                playlist,
+                startIndex: playlist ? index : undefined,
+            };
+            const previous = launchRequest.current?.result.catch(() => {});
+            const result = (previous ?? Promise.resolve()).then(() => {
+                if (launchRequest.current?.key === launchKey) return invoke<void>('cmd_play_in_mpv', args);
+            });
+            launchRequest.current = { key: launchKey, result };
         }
-    }, [isMedia, streamUrl, isPlayingInMpv, mpvError, file.id, file.folder_id, file.name, file, sortedPlaylistFiles, streamInfo, fileFolderParam]);
+
+        let active = true;
+        launchRequest.current.result.then(() => {
+            if (active) setLaunchStatus({ key: launchKey, error: null });
+        }).catch(error => {
+            if (!active) return;
+            const message = humanizeError(error, i18n.t('errors.action_play'));
+            setLaunchStatus({ key: launchKey, error: message });
+            toast.error(message);
+        });
+        return () => { active = false; };
+    }, [file, isMedia, launchKey, playlistFiles, streamInfo]);
 
     // Handle keyboard shortcuts (Left/Right arrow keys for navigation, Esc for close)
     useEffect(() => {
@@ -157,18 +153,18 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, total
                 )}
 
                 {/* Media Icon & Status */}
-                {!streamUrl ? (
-                    <div className="flex flex-col items-center gap-4 py-6">
-                        <div className="w-10 h-10 border-4 border-stash-primary border-t-transparent rounded-full animate-spin"></div>
-                        <p className="text-white/80">Connecting stream...</p>
-                    </div>
-                ) : mpvError ? (
+                {mpvError ? (
                     <div className="flex flex-col items-center gap-4 py-4 text-center">
                         <div className="w-16 h-16 rounded-full bg-red-500/10 flex items-center justify-center text-red-500 border border-red-500/20">
                             <X className="w-8 h-8" />
                         </div>
                         <h3 className="text-lg font-bold text-white">Failed to Play Media</h3>
                         <p className="text-sm text-white/60 max-w-sm">{mpvError}</p>
+                    </div>
+                ) : !streamInfo ? (
+                    <div className="flex flex-col items-center gap-4 py-6">
+                        <div className="w-10 h-10 border-4 border-stash-primary border-t-transparent rounded-full animate-spin"></div>
+                        <p className="text-white/80">Connecting stream...</p>
                     </div>
                 ) : (
                     <>
@@ -183,28 +179,14 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, total
                         <div>
                             <h3 className="text-xl font-bold text-white mb-2 line-clamp-2 px-6">{file.name}</h3>
                             <p className="text-sm text-white/60">
-                                {isPlayingInMpv 
-                                    ? `Playing ${isVideo ? 'video' : 'audio'} natively in MPV...` 
-                                    : `Opening ${isVideo ? 'video' : 'audio'} in MPV...`}
+                                {currentStatus ? 'Opened in player' : 'Opening player...'}
                             </p>
                         </div>
 
                         <div className="flex flex-col gap-2 w-full mt-2">
                             <button
-                                onClick={() => {
-                                    if (streamUrl) {
-                                        invoke('cmd_play_in_mpv', {
-                                            url: streamUrl,
-                                            messageId: file.id,
-                                            folderId: file.folder_id,
-                                            title: file.name,
-                                            playlist: playlistItems,
-                                            startIndex: startIndex !== undefined && startIndex >= 0 ? startIndex : undefined
-                                        }).catch(err => {
-                                            toast.error(humanizeError(err, i18n.t('errors.action_play')));
-                                        });
-                                    }
-                                }}
+                                onClick={() => setRetry(value => value + 1)}
+                                disabled={!currentStatus}
                                 className="w-full py-3 bg-stash-primary text-black rounded-xl hover:shadow-lg hover:shadow-stash-primary/20 transition-all text-sm font-semibold"
                             >
                                 Reopen in MPV

@@ -255,7 +255,7 @@ export function getNextEpisode(currentFile: TelegramFile, folderFiles: TelegramF
 
     // Filter candidate files to only include video files that belong to the SAME series
     const sameSeriesFiles = folderFiles.filter(f => {
-        if (f.type === 'folder' || !isVideoFile(f.name)) return false;
+        if ((f.folder_id ?? null) !== (currentFile.folder_id ?? null) || f.type === 'folder' || !isVideoFile(f.name)) return false;
         if (currentTitle) {
             const info = parseEpisodeInfo(f.name);
             if (info.seriesTitle && info.seriesTitle.toLowerCase().trim() !== currentTitle) {
@@ -307,13 +307,14 @@ export function groupRecentWatchEntries(entries: WatchHistoryEntry[]): WatchHist
 
     for (const entry of entries) {
         const info = parseEpisodeInfo(entry.file_name);
+        const folder = entry.folder_id ?? 'home';
         let groupKey: string;
 
         if (info.isEpisode) {
             // Group by series title if extracted, otherwise by folder_id + series pattern
             const titleKey = info.seriesTitle ? info.seriesTitle.toLowerCase().trim() : '';
             if (titleKey) {
-                groupKey = `series-title:${titleKey}`;
+                groupKey = `series-title:${folder}:${titleKey}`;
             } else if (entry.folder_id !== null && entry.folder_id !== undefined) {
                 groupKey = `series-folder:${entry.folder_id}`;
             } else {
@@ -321,7 +322,7 @@ export function groupRecentWatchEntries(entries: WatchHistoryEntry[]): WatchHist
             }
         } else {
             // Standalone video/movie
-            groupKey = `movie:${entry.file_id}`;
+            groupKey = `movie:${folder}:${entry.file_id}`;
         }
 
         if (!seenGroups.has(groupKey)) {
