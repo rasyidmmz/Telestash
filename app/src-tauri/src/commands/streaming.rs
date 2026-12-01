@@ -191,6 +191,7 @@ fn drain_player_events(rx: tauri::async_runtime::Receiver<tauri_plugin_shell::pr
 ///
 /// `/T` also terminates children MPV may have started, and `CREATE_NO_WINDOW`
 /// keeps the helper from flashing a console window at the user.
+#[cfg(windows)]
 fn kill_external_player(pid: u32) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -211,6 +212,7 @@ pub fn stop_tracked_player(player: &PlayerProcess) {
         }
         Some(TrackedPlayer::External(pid)) => {
             log::info!("Stopping previous MPV process (pid {})", pid);
+            #[cfg(windows)]
             kill_external_player(pid);
         }
         None => {}
