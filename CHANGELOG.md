@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [1.9.2-rc.1]
+## [1.9.2-rc.2]
 
 Windows pre-release based on the v1.9.1 interface for testing watch history and MPV resume.
 
@@ -15,6 +15,7 @@ Windows pre-release based on the v1.9.1 interface for testing watch history and 
 ### Changed
 
 - Updated frontend and Rust dependencies for the audit gates and limited default workflow permissions to read-only repository access.
+- Synchronized the npm and Rust updater plugin versions for Windows installer builds.
 
 ## [1.9.1]
 
