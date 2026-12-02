@@ -1,10 +1,11 @@
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 use super::playback_settings::{
     load_playback_settings, HardwareDecodeMode, PlaybackSettingsFile,
 };
+use super::resume::{collect_resume_checkpoints, resume_launch_options, resume_stream_url};
 
 const STREAM_TOKEN_HEADER: &str = "X-TeleStash-Stream-Token";
 
@@ -166,8 +167,8 @@ static ADAPTER_CACHE: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
 pub enum TrackedPlayer {
     /// Spawned through the Tauri shell plugin, which hands back a killable handle.
     Sidecar(tauri_plugin_shell::process::CommandChild),
-    /// Spawned directly (local binary or PATH fallback); only the pid is known.
-    External(u32),
+    /// Spawned directly (local binary or PATH fallback).
+    External(std::process::Child),
 }
 
 /// Holds the running MPV child process.
@@ -180,10 +181,17 @@ pub struct PlayerProcess(pub Mutex<Option<TrackedPlayer>>);
 /// MPV keeps writing to stdout/stderr for the whole session, and the plugin's
 /// event channel holds a single slot, so the receiver must be drained for as
 /// long as the process lives or the pipe reader threads stall.
-fn drain_player_events(rx: tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>) {
+fn drain_player_events(
+    rx: tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>,
+    app_handle: tauri::AppHandle,
+) {
     tauri::async_runtime::spawn(async move {
         let mut rx = rx;
-        while rx.recv().await.is_some() {}
+        while let Some(event) = rx.recv().await {
+            if matches!(event, tauri_plugin_shell::process::CommandEvent::Terminated(_)) {
+                let _ = app_handle.emit("mpv-playback-ended", ());
+            }
+        }
     });
 }
 
@@ -201,25 +209,94 @@ fn kill_external_player(pid: u32) {
         .status();
 }
 
-/// Stop the currently tracked MPV process, if any. Safe to call repeatedly.
-pub fn stop_tracked_player(player: &PlayerProcess) {
-    let tracked = player.0.lock().ok().and_then(|mut guard| guard.take());
-    match tracked {
-        Some(TrackedPlayer::Sidecar(child)) => {
-            log::info!("Stopping previous MPV process (pid {})", child.pid());
-            let _ = child.kill();
+struct ClosePlayerWindow {
+    pid: u32,
+    posted: bool,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+    fn GetWindowThreadProcessId(window: isize, pid: *mut u32) -> u32;
+    fn IsWindowVisible(window: isize) -> i32;
+    fn PostMessageW(window: isize, message: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> std::os::windows::io::RawHandle;
+    fn WaitForSingleObject(handle: std::os::windows::io::RawHandle, milliseconds: u32) -> u32;
+}
+
+unsafe extern "system" fn close_mpv_window(window: isize, data: isize) -> i32 {
+    const WM_CLOSE: u32 = 0x0010;
+    // EnumWindows calls synchronously with the live request passed below.
+    let request = unsafe { &mut *(data as *mut ClosePlayerWindow) };
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, &mut pid);
+        if pid == request.pid && IsWindowVisible(window) != 0 {
+            request.posted = PostMessageW(window, WM_CLOSE, 0, 0) != 0;
+            if request.posted {
+                return 0;
+            }
         }
-        Some(TrackedPlayer::External(pid)) => {
-            log::info!("Stopping previous MPV process (pid {})", pid);
-            kill_external_player(pid);
+    }
+    1
+}
+
+fn close_player_gracefully(pid: u32) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const CLOSE_TIMEOUT_MS: u32 = 1_500;
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
         }
-        None => {}
+        let handle = OwnedHandle::from_raw_handle(handle);
+        if WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_OBJECT_0 {
+            return true;
+        }
+        let mut request = ClosePlayerWindow { pid, posted: false };
+        EnumWindows(close_mpv_window, (&mut request as *mut ClosePlayerWindow) as isize);
+        // MPV's normal window close writes watch-later before the process exits.
+        request.posted && WaitForSingleObject(handle.as_raw_handle(), CLOSE_TIMEOUT_MS) == WAIT_OBJECT_0
     }
 }
 
-fn track_player(player: &PlayerProcess, tracked: TrackedPlayer) {
-    if let Ok(mut guard) = player.0.lock() {
-        *guard = Some(tracked);
+fn notify_when_external_player_exits(child: &std::process::Child, app_handle: tauri::AppHandle) {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    let Ok(handle) = child.as_handle().try_clone_to_owned() else { return };
+    std::thread::spawn(move || {
+        if unsafe { WaitForSingleObject(handle.as_raw_handle(), u32::MAX) } == 0 {
+            let _ = app_handle.emit("mpv-playback-ended", ());
+        }
+    });
+}
+
+/// Stop the currently tracked MPV process, if any. Safe to call repeatedly.
+pub fn stop_tracked_player(player: &PlayerProcess) {
+    if let Ok(mut tracked) = player.0.lock() {
+        stop_player(tracked.take());
+    }
+}
+
+fn stop_player(tracked: Option<TrackedPlayer>) {
+    match tracked {
+        Some(TrackedPlayer::Sidecar(child)) => {
+            if !close_player_gracefully(child.pid()) {
+                let _ = child.kill();
+            }
+        }
+        Some(TrackedPlayer::External(mut child)) => {
+            if matches!(child.try_wait(), Ok(None)) && !close_player_gracefully(child.id()) {
+                kill_external_player(child.id());
+            }
+            let _ = child.try_wait();
+        }
+        None => {}
     }
 }
 
@@ -406,8 +483,13 @@ fn extra_playback_args(settings: &PlaybackSettingsFile) -> Vec<String> {
     super::playback_settings::sanitize_extra_args(&settings.extra_args)
 }
 
+fn matching_playlist_index(items: &[MpvPlaylistItem], url: &str, start_index: Option<usize>) -> Option<usize> {
+    let index = start_index?;
+    (items.len() > 1 && items.get(index)?.url == url).then_some(index)
+}
+
 #[tauri::command]
-pub fn cmd_play_in_mpv(
+pub async fn cmd_play_in_mpv(
     url: String,
     message_id: Option<i32>,
     folder_id: Option<i64>,
@@ -415,9 +497,28 @@ pub fn cmd_play_in_mpv(
     playlist: Option<Vec<MpvPlaylistItem>>,
     start_index: Option<usize>,
     app_handle: tauri::AppHandle,
-    player: State<'_, PlayerProcess>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move ||
+        play_in_mpv(url, message_id, folder_id, title, playlist, start_index, app_handle)
+    ).await.map_err(|error| error.to_string())?
+}
+
+fn play_in_mpv(
+    url: String,
+    message_id: Option<i32>,
+    folder_id: Option<i64>,
+    title: Option<String>,
+    playlist: Option<Vec<MpvPlaylistItem>>,
+    start_index: Option<usize>,
+    app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     let playback = load_playback_settings(&app_handle);
+    let player = app_handle.state::<PlayerProcess>();
+    let mut tracked = player.inner().0.lock().map_err(|error| error.to_string())?;
+    if playback.single_player_instance {
+        stop_player(tracked.take());
+    }
+    let checkpoints = collect_resume_checkpoints(&app_handle);
 
     let watch_later_dir = app_handle
         .path()
@@ -443,7 +544,7 @@ pub fn cmd_play_in_mpv(
     if let Some(dir) = &mpv_config_dir {
         let _ = std::fs::create_dir_all(dir);
         let input_conf = dir.join("input.conf");
-        let conf_content = "# TeleStash MPV Custom Keybindings\nUP add volume 2\nDOWN add volume -2\nWHEEL_UP add volume 2\nWHEEL_DOWN add volume -2\nCtrl+RIGHT seek 30\nCtrl+LEFT seek -30\nShift+RIGHT seek 10\nShift+LEFT seek -10\nc cycle sub\nENTER cycle fullscreen\nKP_ENTER cycle fullscreen\nTAB script-binding stats/display-stats-toggle\nCtrl+f playlist-prev\nCtrl+j playlist-next\n";
+        let conf_content = "# TeleStash MPV Custom Keybindings\nUP add volume 2\nDOWN add volume -2\nWHEEL_UP add volume 2\nWHEEL_DOWN add volume -2\nCtrl+RIGHT seek 30\nCtrl+LEFT seek -30\nShift+RIGHT seek 10\nShift+LEFT seek -10\nc cycle sub\nENTER cycle fullscreen\nKP_ENTER cycle fullscreen\nTAB script-binding stats/display-stats-toggle\nCtrl+f write-watch-later-config; playlist-prev\nCtrl+j write-watch-later-config; playlist-next\n";
         let _ = std::fs::write(&input_conf, conf_content);
         args.push(format!("--input-conf={}", input_conf.display()));
     }
@@ -456,105 +557,80 @@ pub fn cmd_play_in_mpv(
         }
     }
 
-    if let Some(items) = playlist.filter(|p| !p.is_empty()) {
-        if let Some(idx) = start_index {
-            args.push(format!("--playlist-start={}", idx));
+    let (stable_url, token) = strip_token_query(&url);
+    let legacy_position = message_id.and_then(|id| {
+        let pool = app_handle.try_state::<crate::db::DbConnection>()?;
+        super::watch_history::stored_resume_position(pool.inner(), folder_id, id)
+    });
+    let (seek, obsolete) = resume_launch_options(&stable_url, &checkpoints, legacy_position);
+    let extra_args = extra_playback_args(&playback);
+    let override_resume = extra_args.iter().any(|arg|
+        arg.starts_with("--start=") || matches!(arg.as_str(), "--resume-playback=no" | "--no-resume-playback"));
+    if !override_resume && (seek.is_some() || (playback.single_player_instance && !obsolete.is_empty())) {
+        let dir = mpv_config_dir.as_ref().ok_or("Cannot locate the MPV configuration directory")?;
+        let script = dir.join("telestash-resume.lua");
+        let contents = include_str!("mpv_resume.lua");
+        if std::fs::read_to_string(&script).ok().as_deref() != Some(contents) {
+            std::fs::write(&script, contents).map_err(|error| format!("Cannot prepare MPV resume: {error}"))?;
         }
-
-        // Add HTTP token header from the first item
-        let (_, token) = strip_token_query(&items[0].url);
-        if let Some(t) = token {
-            args.push(format!("--http-header-fields={}: {}", STREAM_TOKEN_HEADER, t));
+        args.push(format!("--script={}", script.display()));
+        if let Some(seconds) = seek {
+            args.push(format!("--script-opts-append=telestash-resume-seconds={seconds}"));
         }
+        if playback.single_player_instance && !obsolete.is_empty() {
+            args.push(format!("--script-opts-append=telestash-resume-obsolete={}", obsolete.join(":")));
+        }
+    }
+    if let Some(token) = token {
+        args.push(format!("--http-header-fields={}: {}", STREAM_TOKEN_HEADER, token));
+    }
 
-        if items.len() > 1 {
-            let playlist_dir = app_handle
-                .path()
-                .app_data_dir()
-                .ok()
+    let mut playlist_written = false;
+    if let Some(items) = playlist {
+        if let Some(index) = matching_playlist_index(&items, &url, start_index) {
+            let playlist_dir = app_handle.path().app_data_dir()
                 .map(|dir| dir.join("mpv-playlists"))
-                .unwrap_or_else(|| std::env::temp_dir().join("telestash-playlists"));
-            let _ = std::fs::create_dir_all(&playlist_dir);
+                .unwrap_or_else(|_| std::env::temp_dir().join("telestash-playlists"));
             let playlist_file = playlist_dir.join("current_playlist.m3u8");
-
-            let mut m3u_content = String::from("#EXTM3U\n");
+            let mut m3u = String::from("#EXTM3U\n");
             for item in &items {
-                let (stable_url, _) = strip_token_query(&item.url);
-                if let Some(t) = &item.title {
-                    m3u_content.push_str(&format!("#EXTINF:-1,{}\n", t));
-                } else {
-                    m3u_content.push_str("#EXTINF:-1,Untitled\n");
-                }
-                m3u_content.push_str(&format!("{}\n", stable_url));
+                let (item_url, _) = strip_token_query(&item.url);
+                let item_title = item.title.as_deref().unwrap_or("Untitled").replace(['\r', '\n'], " ");
+                m3u.push_str(&format!("#EXTINF:-1,{item_title}\n{}\n", resume_stream_url(&item_url, &checkpoints)));
             }
-
-            if std::fs::write(&playlist_file, m3u_content).is_ok() {
+            playlist_written = std::fs::create_dir_all(&playlist_dir).is_ok()
+                && std::fs::write(&playlist_file, m3u).is_ok();
+            if playlist_written {
+                args.push(format!("--playlist-start={index}"));
                 args.push(format!("--playlist={}", playlist_file.display()));
-            } else {
-                let (stable_url, _) = strip_token_query(&items[0].url);
-                args.push(stable_url);
             }
+        }
+    }
 
-            // Explicitly attach current item's subtitles for immediate playback
-            let current_item = start_index.and_then(|idx| items.get(idx)).unwrap_or(&items[0]);
-            let active_msg_id = message_id.or(current_item.message_id);
-            let active_folder_id = folder_id.or(current_item.folder_id).unwrap_or(0);
-            let active_title = title.as_deref().or(current_item.title.as_deref());
-
-            if let Some(msg_id) = active_msg_id {
-                attach_matching_subtitles(&mut args, &app_handle, active_folder_id, msg_id, active_title);
-            }
-        } else {
-            let item = &items[0];
-            let (stable_url, _) = strip_token_query(&item.url);
-            if let Some(t) = &item.title {
-                args.push(format!("--force-media-title={}", t));
-                args.push(format!("--title={}", t));
-                args.push(format!("--script-opts=osc-title={}", t));
-            }
-            let active_msg_id = item.message_id.or(message_id);
-            let active_folder_id = item.folder_id.or(folder_id).unwrap_or(0);
-            let active_title = item.title.as_deref().or(title.as_deref());
-            if let Some(msg_id) = active_msg_id {
-                attach_matching_subtitles(&mut args, &app_handle, active_folder_id, msg_id, active_title);
-            }
-            args.push(stable_url);
+    if !playlist_written {
+        if let Some(title) = &title {
+            args.push(format!("--force-media-title={title}"));
+            args.push(format!("--title={title}"));
+            args.push(format!("--script-opts=osc-title={title}"));
         }
-    } else {
-        let (stable_url, token) = strip_token_query(&url);
-        if let Some(t) = token {
-            args.push(format!("--http-header-fields={}: {}", STREAM_TOKEN_HEADER, t));
-        }
-        if let Some(t) = &title {
-            args.push(format!("--force-media-title={}", t));
-            args.push(format!("--title={}", t));
-            args.push(format!("--script-opts=osc-title={}", t));
-        }
-        if let Some(msg_id) = message_id {
-            let active_folder_id = folder_id.unwrap_or(0);
-            attach_matching_subtitles(&mut args, &app_handle, active_folder_id, msg_id, title.as_deref());
-        }
-        args.push(stable_url);
+        args.push(resume_stream_url(&stable_url, &checkpoints).to_owned());
+    }
+    if let Some(message_id) = message_id {
+        attach_matching_subtitles(&mut args, &app_handle, folder_id.unwrap_or(0), message_id, title.as_deref());
     }
 
     // User arguments go last so they can override TeleStash's own flags.
-    args.extend(extra_playback_args(&playback));
+    args.extend(extra_args);
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-
-    // Close the previous player first, otherwise every file switch would stack
-    // another resident MPV process (~hundreds of MB each).
-    if playback.single_player_instance {
-        stop_tracked_player(&player);
-    }
 
     // 1. Try to launch bundled sidecar mpv via Tauri plugin
     use tauri_plugin_shell::ShellExt;
     if let Ok(sidecar) = app_handle.shell().sidecar("mpv") {
         if let Ok((rx, child)) = sidecar.args(arg_refs.clone()).spawn() {
             log::info!("Launched bundled MPV (pid {})", child.pid());
-            drain_player_events(rx);
-            track_player(&player, TrackedPlayer::Sidecar(child));
+            drain_player_events(rx, app_handle.clone());
+            *tracked = Some(TrackedPlayer::Sidecar(child));
             return Ok(());
         }
     }
@@ -566,7 +642,8 @@ pub fn cmd_play_in_mpv(
         match std::process::Command::new(bin).args(&args).spawn() {
             Ok(child) => {
                 log::info!("Launched local MPV (pid {})", child.id());
-                track_player(&player, TrackedPlayer::External(child.id()));
+                notify_when_external_player_exits(&child, app_handle.clone());
+                *tracked = Some(TrackedPlayer::External(child));
                 return Ok(());
             }
             Err(err) => {
@@ -588,7 +665,8 @@ pub fn cmd_play_in_mpv(
             None => format!("Failed to launch MPV: {}. Ensure 'mpv' is installed.", e),
         })?;
     log::info!("Launched system MPV (pid {})", child.id());
-    track_player(&player, TrackedPlayer::External(child.id()));
+    notify_when_external_player_exits(&child, app_handle.clone());
+    *tracked = Some(TrackedPlayer::External(child));
     Ok(())
 }
 
@@ -645,6 +723,20 @@ mod tests {
     use super::*;
     use crate::commands::playback_settings::{HardwareDecodeMode, PlaybackSettingsFile};
     use std::path::PathBuf;
+
+    #[test]
+    fn playlist_requires_the_exact_selected_url_at_the_start_index() {
+        let item = |url: &str| MpvPlaylistItem {
+            url: url.to_owned(), message_id: None, folder_id: None, title: None,
+        };
+        let selected = "http://localhost:14201/stream/20/42/video.mkv";
+        let other = "http://localhost:14201/stream/30/42/video.mkv";
+        let items = [item(other), item(selected)];
+        assert_eq!(matching_playlist_index(&items, selected, Some(1)), Some(1));
+        assert_eq!(matching_playlist_index(&items, selected, Some(0)), None);
+        assert_eq!(matching_playlist_index(&items, selected, Some(99)), None);
+        assert_eq!(matching_playlist_index(&items, selected, None), None);
+    }
 
     fn settings_with(mode: HardwareDecodeMode, adapter: Option<&str>) -> PlaybackSettingsFile {
         PlaybackSettingsFile {

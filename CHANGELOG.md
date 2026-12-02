@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Recent Watch** keeps independent history for each folder and message. The database upgrade preserves existing rows and accepts the folder-aware prerelease schema.
+- **Continue Watching** reads MPV's saved positions, refreshes when TeleStash regains focus, and opens the chosen file even when the current search omits it.
+- **MPV resume** preserves the saved position across in-place media renames and gives MPV time to save before replacing its window.
+
+### Changed
+
+- Updated frontend and Rust dependencies for the audit gates and limited default workflow permissions to read-only repository access.
+
 ## [1.9.1]
 
 ### Added

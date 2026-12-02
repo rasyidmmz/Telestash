@@ -29,7 +29,6 @@ import { StorageAnalyticsModal } from './dashboard/StorageAnalyticsModal';
 import { getRecentWatchHistory, recordWatchEvent, initWatchHistory, WatchHistoryEntry } from '../../utils/watchHistory';
 import { humanizeError } from '../../utils/errorHumanizer';
 import i18n from '../../i18n';
-import { isVideoFile, isAudioFile } from '../../utils';
 import { Link, Copy, Check, X, Loader2 } from '../shared/icons.tsx';
 
 // Hooks
@@ -534,10 +533,11 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
 
     const handlePreview = (file: TelegramFile, orderedFiles?: TelegramFile[]) => {
         const contextFiles = (orderedFiles || displayedFiles).filter((f) => f.type !== 'folder');
-        const contextIndex = contextFiles.findIndex((f) => f.id === file.id);
+        const contextIndex = contextFiles.findIndex(f =>
+            f.id === file.id && (f.folder_id ?? null) === (file.folder_id ?? null));
 
-        setPreviewContextFiles(contextFiles);
-        setPreviewContextIndex(contextIndex);
+        setPreviewContextFiles(contextIndex < 0 ? [file] : contextFiles);
+        setPreviewContextIndex(contextIndex < 0 ? 0 : contextIndex);
 
         const isMedia = isMediaFile(file.name);
         const isPdf = isPdfFile(file.name);
@@ -557,13 +557,20 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
         }
     };
 
+    const openWatchedFile = (file: TelegramFile) => {
+        const folderId = file.folder_id ?? null;
+        if (folderId !== activeFolderId) setActiveFolderId(folderId);
+        handlePreview(file);
+    };
+
     const navigatePreview = useCallback((step: 1 | -1) => {
         if (previewContextFiles.length === 0) return;
 
-        const currentFileId = previewFile?.id ?? playingFile?.id ?? pdfFile?.id;
-        if (!currentFileId) return;
+        const currentFile = previewFile ?? playingFile ?? pdfFile;
+        if (!currentFile) return;
 
-        const currentIndex = previewContextFiles.findIndex((f) => f.id === currentFileId);
+        const currentIndex = previewContextFiles.findIndex(f =>
+            f.id === currentFile.id && (f.folder_id ?? null) === (currentFile.folder_id ?? null));
         if (currentIndex === -1) return;
 
         const nextIndex = (currentIndex + step + previewContextFiles.length) % previewContextFiles.length;
@@ -776,7 +783,7 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
                         currentIndex={previewContextIndex}
                         totalItems={previewContextFiles.length}
                         activeFolderId={activeFolderId}
-                        playlistFiles={displayedFiles.filter(f => isVideoFile(f.name) || isAudioFile(f.name))}
+                        playlistFiles={previewContextFiles}
                         key="media-player"
                     />
                 )}
@@ -885,36 +892,21 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
                     <RecentWatchBar
                         entries={watchHistory}
                         currentFiles={displayedFiles}
-                        onPlayFile={(file) => {
-                            const entryFolderId = file.folder_id ?? null;
-                            if (entryFolderId !== activeFolderId) {
-                                setActiveFolderId(entryFolderId);
-                            }
-                            setPlayingFile(file);
-                        }}
+                        onPlayFile={openWatchedFile}
                         onPlay={(entry) => {
-                            // Always build targetFile from history entry so the
-                            // correct file identity (id, name, folder_id) is used.
-                            const targetFile: TelegramFile = displayedFiles.find(f => f.id === entry.file_id) || ({
+                            const entryFolderId = entry.folder_id ?? null;
+                            const matches = (f: TelegramFile) =>
+                                f.id === entry.file_id && (f.folder_id ?? null) === entryFolderId;
+                            const targetFile: TelegramFile = displayedFiles.find(matches) ?? allFiles.find(matches) ?? {
                                 id: entry.file_id,
                                 name: entry.file_name,
                                 type: 'file',
                                 size: entry.file_size,
                                 sizeStr: formatBytes(entry.file_size),
-                                date: entry.timestamp,
                                 folder_id: entry.folder_id ?? undefined
-                            } as unknown as TelegramFile);
+                            };
 
-                            // If the file lives in a different folder, navigate there first.
-                            // displayedFiles will be empty while the new folder loads, so
-                            // MediaPlayer will receive an empty playlist and MPV will play
-                            // only this exact file — correct title, correct stream URL.
-                            const entryFolderId = entry.folder_id ?? null;
-                            if (entryFolderId !== activeFolderId) {
-                                setActiveFolderId(entryFolderId);
-                            }
-
-                            setPlayingFile(targetFile);
+                            openWatchedFile(targetFile);
                         }}
                         onRefresh={refreshWatchHistory}
                         onAnalyticsClick={() => setShowWatchAnalytics(true)}
