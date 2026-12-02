@@ -117,7 +117,7 @@ The data path is intentionally short and deterministic: the Windows application 
 * ⭐ **Favorites & All Favorites**: Star files per folder; filter ★ only, or open a virtual All Favorites view across folders (no extra Telegram folder).
 * 🏷️ **Manual Tags**: Assign custom tags to files, badge them on cards, and filter with chips.
 * 🔃 **Per-folder Sort Memory**: Name/size/date sort and direction persist per folder in local SQLite.
-* ⏱️ **MPV-accurate Resume**: Continue Watching reads MPV watch-later positions for true playback progress.
+* ⏱️ **MPV-accurate Resume** opens the selected video at MPV's latest saved position. Continue Watching keeps each folder's watch history separate.
 * 📤 **Single-Path Upload Console**: One file-picker upload flow into the active folder, always visible as the first item in the file grid/list — no drag-drop, folder, or URL ingestion paths.
 * 📊 **Transfer Diagnostics**: Detailed error classification, attempt history, part indexes, and retry decisions in the desktop logs view.
 * 🖥️ **Windows 11 System Integration**: Autostart toggle via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.

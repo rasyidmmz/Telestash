@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.9.2-rc.1]
+
+Windows pre-release based on the v1.9.1 interface for testing watch history and MPV resume.
+
 ### Fixed
 
 - **Recent Watch** keeps independent history for each folder and message. The database upgrade preserves existing rows and accepts the folder-aware prerelease schema.
